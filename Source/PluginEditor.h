@@ -32,6 +32,9 @@ private:
     juce::Label topologyLabel;
     juce::ComboBox topologyBox;
 
+    juce::Label precisionLabel;
+    juce::ComboBox precisionBox;
+
     juce::Label frequencyLabel;
     juce::Slider frequencySlider;
     juce::Label frequencyValueLabel;
@@ -49,6 +52,7 @@ private:
 
     std::unique_ptr<ComboAttachment> modeAttachment;
     std::unique_ptr<ComboAttachment> topologyAttachment;
+    std::unique_ptr<ComboAttachment> precisionAttachment;
     std::unique_ptr<SliderAttachment> frequencyAttachment;
     std::unique_ptr<ButtonAttachment> snapAttachment;
     std::unique_ptr<ComboAttachment> orderAttachment;

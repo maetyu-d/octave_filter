@@ -10,6 +10,7 @@ constexpr auto frequencyParamId = "frequency";
 constexpr auto isoSnapParamId = "isoSnap";
 constexpr auto topologyParamId = "topology";
 constexpr auto orderParamId = "order";
+constexpr auto precisionParamId = "precision";
 constexpr auto mixParamId = "mix";
 constexpr auto outputGainParamId = "outputGain";
 
@@ -24,13 +25,76 @@ constexpr std::array<float, 28> thirdOctaveIsoCentres {
 };
 } // namespace
 
+OctaveFilterAudioProcessor::SurgicalDesignerThread::SurgicalDesignerThread(OctaveFilterAudioProcessor& ownerProcessor)
+    : juce::Thread("OctaveFilterSurgicalDesigner"), owner(ownerProcessor)
+{
+    startThread();
+}
+
+OctaveFilterAudioProcessor::SurgicalDesignerThread::~SurgicalDesignerThread()
+{
+    signalThreadShouldExit();
+    notify();
+    stopThread(2000);
+}
+
+void OctaveFilterAudioProcessor::SurgicalDesignerThread::requestDesign(SurgicalDesignRequest request)
+{
+    {
+        const std::lock_guard<std::mutex> lock(requestMutex);
+        latestRequest = request;
+        hasPendingRequest = true;
+    }
+
+    notify();
+}
+
+void OctaveFilterAudioProcessor::SurgicalDesignerThread::run()
+{
+    while (! threadShouldExit())
+    {
+        SurgicalDesignRequest request;
+        bool shouldProcess = false;
+
+        {
+            const std::lock_guard<std::mutex> lock(requestMutex);
+            if (hasPendingRequest)
+            {
+                request = latestRequest;
+                hasPendingRequest = false;
+                shouldProcess = true;
+            }
+        }
+
+        if (! shouldProcess)
+        {
+            wait(100);
+            continue;
+        }
+
+        auto coefficients = OctaveFilterAudioProcessor::makeLinearPhaseBandPassCoefficients(owner.currentSampleRate,
+                                                                                            request.lowerCutoffFrequency,
+                                                                                            request.upperCutoffFrequency,
+                                                                                            request.centreFrequency,
+                                                                                            request.tapCount);
+
+        if (threadShouldExit())
+            break;
+
+        owner.acceptDesignedSurgicalCoefficients(coefficients, request.version, request.tapCount);
+    }
+}
+
 OctaveFilterAudioProcessor::OctaveFilterAudioProcessor()
     : AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
                                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "Parameters", createParameterLayout())
+      apvts(*this, nullptr, "Parameters", createParameterLayout()),
+      surgicalDesigner(*this)
 {
     syncSmoothersImmediately();
 }
+
+OctaveFilterAudioProcessor::~OctaveFilterAudioProcessor() = default;
 
 void OctaveFilterAudioProcessor::prepareToPlay(double sampleRate, int)
 {
@@ -38,6 +102,8 @@ void OctaveFilterAudioProcessor::prepareToPlay(double sampleRate, int)
     smoothedFrequency.reset(sampleRate, 0.03);
     smoothedMix.reset(sampleRate, 0.03);
     smoothedOutputGain.reset(sampleRate, 0.03);
+    surgicalCrossfade = 1.0f;
+    surgicalCrossfadeStep = static_cast<float>(1.0 / (0.02 * sampleRate));
     syncSmoothersImmediately();
     resetFilters();
     updateFilterConfiguration(true);
@@ -71,17 +137,29 @@ void OctaveFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     for (auto channel = totalInputChannels; channel < totalOutputChannels; ++channel)
         buffer.clear(channel, 0, buffer.getNumSamples());
 
+    const auto surgicalModeActive = currentTopology == FilterTopology::surgicalIso;
+
+    if (surgicalModeActive)
+        publishPendingSurgicalCoefficients();
+
     for (auto sampleIndex = 0; sampleIndex < buffer.getNumSamples(); ++sampleIndex)
     {
-        const auto currentFrequency = getEffectiveFrequencyHz(smoothedFrequency.getNextValue());
-        const auto [lowerEdge, upperEdge] = getBandEdges(currentFrequency);
-
-        if (configuredFrequencyHz < 0.0f
-            || std::abs(currentFrequency - configuredFrequencyHz) > 0.01f
-            || std::abs(lowerEdge - configuredLowerCutoffHz) > 0.01f
-            || std::abs(upperEdge - configuredUpperCutoffHz) > 0.01f)
+        if (! surgicalModeActive)
         {
-            updateAllCoefficients(currentFrequency);
+            const auto currentFrequency = getEffectiveFrequencyHz(smoothedFrequency.getNextValue());
+            const auto [lowerEdge, upperEdge] = getBandEdges(currentFrequency);
+
+            if (configuredFrequencyHz < 0.0f
+                || std::abs(currentFrequency - configuredFrequencyHz) > 0.01f
+                || std::abs(lowerEdge - configuredLowerCutoffHz) > 0.01f
+                || std::abs(upperEdge - configuredUpperCutoffHz) > 0.01f)
+            {
+                updateAllCoefficients(currentFrequency);
+            }
+        }
+        else
+        {
+            smoothedFrequency.skip(1);
         }
 
         const auto wetMix = smoothedMix.getNextValue();
@@ -94,6 +172,17 @@ void OctaveFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
             const auto input = channelData[sampleIndex];
             const auto filtered = processTopologySample(channel, input);
             channelData[sampleIndex] = ((filtered * wetMix) + (input * dryMix)) * outputGain;
+        }
+
+        if (surgicalModeActive && surgicalCrossfade < 1.0f)
+        {
+            surgicalCrossfade = juce::jmin(1.0f, surgicalCrossfade + surgicalCrossfadeStep);
+
+            if (surgicalCrossfade >= 1.0f)
+            {
+                for (auto& filterBank : filterBanks)
+                    filterBank.linearPhaseAIsActive = ! filterBank.linearPhaseAIsActive;
+            }
         }
     }
 }
@@ -197,13 +286,20 @@ juce::AudioProcessorValueTreeState::ParameterLayout OctaveFilterAudioProcessor::
     parameters.push_back(std::make_unique<juce::AudioParameterChoice>(
         topologyParamId,
         "Topology",
-        juce::StringArray { "Constant-Q", "Butterworth Band", "Phase-Matched LR" },
+        juce::StringArray { "Constant-Q", "Butterworth Band", "Phase-Matched LR", "Surgical ISO" },
         0));
 
     parameters.push_back(std::make_unique<juce::AudioParameterChoice>(
         orderParamId,
         "Order",
-        juce::StringArray { "12 dB/Oct", "24 dB/Oct", "36 dB/Oct", "48 dB/Oct" },
+        juce::StringArray { "12 dB/Oct", "24 dB/Oct", "36 dB/Oct", "48 dB/Oct",
+                            "60 dB/Oct", "72 dB/Oct", "84 dB/Oct", "96 dB/Oct" },
+        3));
+
+    parameters.push_back(std::make_unique<juce::AudioParameterChoice>(
+        precisionParamId,
+        "Surgical Precision",
+        juce::StringArray { "High FIR", "Ultra FIR", "Maximum FIR" },
         1));
 
     parameters.push_back(std::make_unique<juce::AudioParameterFloat>(
@@ -228,7 +324,14 @@ juce::String OctaveFilterAudioProcessor::getFrequencyLabelText() const
     const auto effectiveFrequency = getEffectiveFrequencyHz(smoothedFrequency.getTargetValue());
     const auto value = effectiveFrequency >= 1000.0f ? effectiveFrequency / 1000.0f : effectiveFrequency;
     const auto suffix = effectiveFrequency >= 1000.0f ? " kHz" : " Hz";
-    return juce::String(value, effectiveFrequency >= 1000.0f ? 2 : 1) + suffix + (isoSnapEnabled ? " ISO" : "");
+    const auto isoText = (isoSnapEnabled || currentTopology == FilterTopology::surgicalIso) ? " ISO" : "";
+    const auto exactText = currentTopology == FilterTopology::surgicalIso ? " Exact" : "";
+    return juce::String(value, effectiveFrequency >= 1000.0f ? 2 : 1) + suffix + isoText + exactText;
+}
+
+uint64_t OctaveFilterAudioProcessor::getResponseRevision() const
+{
+    return responseRevision.load();
 }
 
 std::vector<double> OctaveFilterAudioProcessor::getResponseMagnitudes(const std::vector<double>& frequencies) const
@@ -263,6 +366,29 @@ std::vector<double> OctaveFilterAudioProcessor::getResponseMagnitudes(const std:
         return magnitudes;
     }
 
+    if (currentTopology == FilterTopology::surgicalIso)
+    {
+        typename FIRCoefficients::Ptr surgicalCoefficients;
+
+        {
+            const std::lock_guard<std::mutex> lock(activeSurgicalMutex);
+            surgicalCoefficients = activeSurgicalCoefficients;
+        }
+
+        if (surgicalCoefficients != nullptr)
+        {
+            surgicalCoefficients->getMagnitudeForFrequencyArray(frequencyBuffer.data(),
+                                                                magnitudes.data(),
+                                                                frequencyBuffer.size(),
+                                                                currentSampleRate);
+
+            for (auto& magnitude : magnitudes)
+                magnitude = juce::Decibels::gainToDecibels(magnitude, -120.0);
+
+            return magnitudes;
+        }
+    }
+
     std::vector<double> hpMagnitudes(frequencies.size(), 0.0);
     std::vector<double> lpMagnitudes(frequencies.size(), 0.0);
     highPass->getMagnitudeForFrequencyArray(frequencyBuffer.data(),
@@ -276,7 +402,7 @@ std::vector<double> OctaveFilterAudioProcessor::getResponseMagnitudes(const std:
 
     for (size_t i = 0; i < frequencyBuffer.size(); ++i)
     {
-        const auto gain = std::pow(hpMagnitudes[i], stageCount) * std::pow(lpMagnitudes[i], stageCount);
+        auto gain = std::pow(hpMagnitudes[i], stageCount) * std::pow(lpMagnitudes[i], stageCount);
         magnitudes[i] = juce::Decibels::gainToDecibels(gain, -48.0);
     }
 
@@ -310,26 +436,44 @@ void OctaveFilterAudioProcessor::updateFilterConfiguration(bool forceReset)
     const auto modeIndex = static_cast<int>(apvts.getRawParameterValue(modeParamId)->load());
     const auto topologyIndex = static_cast<int>(apvts.getRawParameterValue(topologyParamId)->load());
     const auto orderIndex = static_cast<int>(apvts.getRawParameterValue(orderParamId)->load());
-    const auto snapEnabled = apvts.getRawParameterValue(isoSnapParamId)->load() >= 0.5f;
+    const auto precisionIndex = static_cast<int>(apvts.getRawParameterValue(precisionParamId)->load());
+    const auto requestedSnap = apvts.getRawParameterValue(isoSnapParamId)->load() >= 0.5f;
 
     const auto newMode = modeIndex == 0 ? FilterMode::octave : FilterMode::thirdOctave;
     const auto newStageCount = juce::jlimit(1, static_cast<int>(maxStages), orderIndex + 1);
     const auto newTopology = topologyFromIndex(topologyIndex);
+    const auto snapEnabled = requestedSnap || newTopology == FilterTopology::surgicalIso;
 
     const auto modeChanged = newMode != currentMode;
     const auto orderChanged = newStageCount != currentStageCount;
     const auto topologyChanged = newTopology != currentTopology;
     const auto snapChanged = snapEnabled != isoSnapEnabled;
+    const auto precisionChanged = precisionIndex != surgicalPrecisionIndex;
 
     currentMode = newMode;
     currentStageCount = newStageCount;
     currentTopology = newTopology;
     isoSnapEnabled = snapEnabled;
+    surgicalPrecisionIndex = precisionIndex;
 
-    if (forceReset || modeChanged || orderChanged || topologyChanged || snapChanged)
+    if (forceReset || modeChanged || orderChanged || topologyChanged || snapChanged || precisionChanged)
         resetFilters();
 
-    updateAllCoefficients(getEffectiveFrequencyHz(smoothedFrequency.getTargetValue()));
+    const auto targetFrequency = getEffectiveFrequencyHz(smoothedFrequency.getTargetValue());
+    const auto [targetLowerEdge, targetUpperEdge] = getBandEdges(targetFrequency);
+    const auto needsCoefficientUpdate = forceReset
+                                        || configuredFrequencyHz < 0.0f
+                                        || std::abs(targetFrequency - configuredFrequencyHz) > 0.01f
+                                        || std::abs(targetLowerEdge - configuredLowerCutoffHz) > 0.01f
+                                        || std::abs(targetUpperEdge - configuredUpperCutoffHz) > 0.01f
+                                        || modeChanged
+                                        || orderChanged
+                                        || topologyChanged
+                                        || snapChanged
+                                        || precisionChanged;
+
+    if (needsCoefficientUpdate)
+        updateAllCoefficients(targetFrequency);
 }
 
 void OctaveFilterAudioProcessor::resetFilters()
@@ -337,6 +481,16 @@ void OctaveFilterAudioProcessor::resetFilters()
     configuredFrequencyHz = -1.0f;
     configuredLowerCutoffHz = -1.0f;
     configuredUpperCutoffHz = -1.0f;
+    currentSurgicalDesignVersion = 0;
+    configuredFIRTapCount = 0;
+    surgicalFilterReady = false;
+    surgicalCrossfade = 1.0f;
+    pendingSurgicalCoefficients = nullptr;
+    pendingSurgicalVersion = 0;
+    pendingSurgicalTapCount = 0;
+    surgicalSwapPending.store(false);
+    activeSurgicalCoefficients = nullptr;
+    responseRevision.fetch_add(1);
 
     for (auto& filterBank : filterBanks)
     {
@@ -348,6 +502,12 @@ void OctaveFilterAudioProcessor::resetFilters()
                 filter.coefficients = new Coefficients(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
             }
         }
+
+        filterBank.linearPhaseA = FIRFilter();
+        filterBank.linearPhaseB = FIRFilter();
+        filterBank.linearPhaseA.reset();
+        filterBank.linearPhaseB.reset();
+        filterBank.linearPhaseAIsActive = true;
     }
 }
 
@@ -360,8 +520,11 @@ float OctaveFilterAudioProcessor::getEffectiveFrequencyHz(float rawFrequency) co
 std::pair<float, float> OctaveFilterAudioProcessor::getBandEdges(float centreFrequency) const
 {
     const auto halfBandwidth = 0.5f * bandwidthInOctavesForMode(currentMode);
-    const auto lower = centreFrequency / std::pow(2.0f, halfBandwidth);
-    const auto upper = centreFrequency * std::pow(2.0f, halfBandwidth);
+    const auto calibratedCentre = currentTopology == FilterTopology::surgicalIso
+                                      ? snapToIsoCentreFrequency(centreFrequency, currentMode)
+                                      : centreFrequency;
+    const auto lower = calibratedCentre / std::pow(2.0f, halfBandwidth);
+    const auto upper = calibratedCentre * std::pow(2.0f, halfBandwidth);
 
     return {
         juce::jlimit(10.0f, static_cast<float>(0.49 * currentSampleRate), lower),
@@ -377,6 +540,16 @@ int OctaveFilterAudioProcessor::getEffectiveStageCount() const
     return currentStageCount;
 }
 
+int OctaveFilterAudioProcessor::getEffectiveFIRTapCount() const
+{
+    switch (surgicalPrecisionIndex)
+    {
+        case 0: return 511;
+        case 2: return 2047;
+        default: return 1023;
+    }
+}
+
 float OctaveFilterAudioProcessor::processTopologySample(int channel, float inputSample)
 {
     auto& filterBank = filterBanks[static_cast<size_t>(channel)];
@@ -387,6 +560,39 @@ float OctaveFilterAudioProcessor::processTopologySample(int channel, float input
         for (auto stage = 0; stage < currentStageCount; ++stage)
             value = filterBank.bandPass[static_cast<size_t>(stage)].processSample(value);
         return value;
+    }
+
+    if (currentTopology == FilterTopology::surgicalIso)
+    {
+        if (! surgicalFilterReady)
+        {
+            auto value = inputSample;
+            const auto stageCount = getEffectiveStageCount();
+
+            for (auto stage = 0; stage < stageCount; ++stage)
+                value = filterBank.bandPass[static_cast<size_t>(stage)].processSample(value);
+
+            for (auto stage = 0; stage < stageCount; ++stage)
+                value = filterBank.highPass[static_cast<size_t>(stage)].processSample(value);
+
+            for (auto stage = 0; stage < stageCount; ++stage)
+                value = filterBank.lowPass[static_cast<size_t>(stage)].processSample(value);
+
+            return value;
+        }
+
+        auto& activeFilter = filterBank.linearPhaseAIsActive ? filterBank.linearPhaseA : filterBank.linearPhaseB;
+        auto& standbyFilter = filterBank.linearPhaseAIsActive ? filterBank.linearPhaseB : filterBank.linearPhaseA;
+        const auto activeSample = activeFilter.processSample(inputSample);
+
+        if (surgicalCrossfade < 1.0f)
+        {
+            const auto standbySample = standbyFilter.processSample(inputSample);
+            const auto blended = (activeSample * (1.0f - surgicalCrossfade)) + (standbySample * surgicalCrossfade);
+            return blended;
+        }
+
+        return activeSample;
     }
 
     auto value = inputSample;
@@ -403,16 +609,18 @@ float OctaveFilterAudioProcessor::processTopologySample(int channel, float input
 
 void OctaveFilterAudioProcessor::updateAllCoefficients(float centreFrequency)
 {
-    configuredFrequencyHz = centreFrequency;
-    const auto [lowerEdge, upperEdge] = getBandEdges(centreFrequency);
+    configuredFrequencyHz = currentTopology == FilterTopology::surgicalIso
+                                ? snapToIsoCentreFrequency(centreFrequency, currentMode)
+                                : centreFrequency;
+    const auto [lowerEdge, upperEdge] = getBandEdges(configuredFrequencyHz);
     configuredLowerCutoffHz = lowerEdge;
     configuredUpperCutoffHz = upperEdge;
+    responseRevision.fetch_add(1);
 
     const auto q = qForBandwidth(bandwidthInOctavesForMode(currentMode));
-    auto bandPass = makeBandPassCoefficients(currentSampleRate, centreFrequency, q);
+    auto bandPass = makeBandPassCoefficients(currentSampleRate, configuredFrequencyHz, q);
     auto highPass = makeHighPassCoefficients(currentSampleRate, lowerEdge, juce::MathConstants<float>::sqrt2);
     auto lowPass = makeLowPassCoefficients(currentSampleRate, upperEdge, juce::MathConstants<float>::sqrt2);
-
     for (auto& filterBank : filterBanks)
     {
         for (size_t stage = 0; stage < maxStages; ++stage)
@@ -422,6 +630,9 @@ void OctaveFilterAudioProcessor::updateAllCoefficients(float centreFrequency)
             *filterBank.lowPass[stage].coefficients = *lowPass;
         }
     }
+
+    if (currentTopology == FilterTopology::surgicalIso)
+        queueSurgicalDesign(configuredFrequencyHz, lowerEdge, upperEdge);
 }
 
 float OctaveFilterAudioProcessor::bandwidthInOctavesForMode(FilterMode mode)
@@ -459,6 +670,114 @@ const std::vector<float>& OctaveFilterAudioProcessor::getIsoCentres(FilterMode m
     static const std::vector<float> octaveCentres(octaveIsoCentres.begin(), octaveIsoCentres.end());
     static const std::vector<float> thirdOctaveCentres(thirdOctaveIsoCentres.begin(), thirdOctaveIsoCentres.end());
     return mode == FilterMode::octave ? octaveCentres : thirdOctaveCentres;
+}
+
+OctaveFilterAudioProcessor::FIRCoefficients::Ptr
+OctaveFilterAudioProcessor::makeLinearPhaseBandPassCoefficients(double sampleRate,
+                                                                float lowerCutoffFrequency,
+                                                                float upperCutoffFrequency,
+                                                                float centreFrequency,
+                                                                int tapCount)
+{
+    const auto oddTapCount = (tapCount % 2 == 0) ? (tapCount + 1) : tapCount;
+    std::vector<float> taps(static_cast<size_t>(oddTapCount), 0.0f);
+    const auto halfOrder = 0.5 * static_cast<double>(oddTapCount - 1);
+    const auto lowerNormalised = static_cast<double>(lowerCutoffFrequency) / sampleRate;
+    const auto upperNormalised = static_cast<double>(upperCutoffFrequency) / sampleRate;
+
+    for (int n = 0; n < oddTapCount; ++n)
+    {
+        const auto offset = static_cast<double>(n) - halfOrder;
+
+        auto sinc = [] (double x)
+        {
+            if (std::abs(x) < 1.0e-8)
+                return 1.0;
+
+            return std::sin(juce::MathConstants<double>::pi * x) / (juce::MathConstants<double>::pi * x);
+        };
+
+        const auto ideal = (2.0 * upperNormalised * sinc(2.0 * upperNormalised * offset))
+                           - (2.0 * lowerNormalised * sinc(2.0 * lowerNormalised * offset));
+        const auto phase = (juce::MathConstants<double>::twoPi * static_cast<double>(n)) / static_cast<double>(oddTapCount - 1);
+        const auto window = 0.42 - (0.5 * std::cos(phase)) + (0.08 * std::cos(2.0 * phase));
+
+        taps[static_cast<size_t>(n)] = static_cast<float>(ideal * window);
+    }
+
+    auto coeffs = new FIRCoefficients(taps.data(), taps.size());
+    const auto magnitude = coeffs->getMagnitudeForFrequency(static_cast<double>(centreFrequency), sampleRate);
+
+    if (magnitude > 1.0e-6)
+    {
+        const auto gain = 1.0 / magnitude;
+        for (auto& tap : coeffs->coefficients)
+            tap = static_cast<float>(static_cast<double>(tap) * gain);
+    }
+
+    return coeffs;
+}
+
+void OctaveFilterAudioProcessor::publishPendingSurgicalCoefficients()
+{
+    if (! surgicalSwapPending.exchange(false))
+        return;
+
+    typename FIRCoefficients::Ptr coefficientsToApply;
+    uint64_t versionToApply = 0;
+    int tapCountToApply = 0;
+
+    {
+        const std::lock_guard<std::mutex> lock(surgicalResultMutex);
+        coefficientsToApply = pendingSurgicalCoefficients;
+        versionToApply = pendingSurgicalVersion;
+        tapCountToApply = pendingSurgicalTapCount;
+    }
+
+    if (coefficientsToApply == nullptr || versionToApply != currentSurgicalDesignVersion)
+        return;
+
+    for (auto& filterBank : filterBanks)
+    {
+        auto& standbyFilter = filterBank.linearPhaseAIsActive ? filterBank.linearPhaseB : filterBank.linearPhaseA;
+        standbyFilter.coefficients = coefficientsToApply;
+        standbyFilter.reset();
+    }
+
+    configuredFIRTapCount = tapCountToApply;
+    surgicalCrossfade = 0.0f;
+    surgicalFilterReady = true;
+    responseRevision.fetch_add(1);
+
+    {
+        const std::lock_guard<std::mutex> lock(activeSurgicalMutex);
+        activeSurgicalCoefficients = coefficientsToApply;
+    }
+}
+
+void OctaveFilterAudioProcessor::queueSurgicalDesign(float centreFrequency,
+                                                     float lowerCutoffFrequency,
+                                                     float upperCutoffFrequency)
+{
+    configuredFIRTapCount = getEffectiveFIRTapCount();
+    ++currentSurgicalDesignVersion;
+
+    surgicalDesigner.requestDesign({ centreFrequency,
+                                     lowerCutoffFrequency,
+                                     upperCutoffFrequency,
+                                     configuredFIRTapCount,
+                                     currentSurgicalDesignVersion });
+}
+
+void OctaveFilterAudioProcessor::acceptDesignedSurgicalCoefficients(typename FIRCoefficients::Ptr coefficients,
+                                                                    uint64_t version,
+                                                                    int tapCount)
+{
+    const std::lock_guard<std::mutex> lock(surgicalResultMutex);
+    pendingSurgicalCoefficients = coefficients;
+    pendingSurgicalVersion = version;
+    pendingSurgicalTapCount = tapCount;
+    surgicalSwapPending.store(true);
 }
 
 OctaveFilterAudioProcessor::Coefficients::Ptr
@@ -504,6 +823,7 @@ OctaveFilterAudioProcessor::FilterTopology OctaveFilterAudioProcessor::topologyF
     {
         case 1: return FilterTopology::butterworth;
         case 2: return FilterTopology::linkwitzRiley;
+        case 3: return FilterTopology::surgicalIso;
         default: return FilterTopology::constantQ;
     }
 }

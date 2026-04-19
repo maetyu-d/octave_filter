@@ -19,10 +19,22 @@ class OctaveFilterAudioProcessorEditor::ResponsePlot final : public juce::Compon
                                                              private juce::Timer
 {
 public:
-    explicit ResponsePlot(OctaveFilterAudioProcessor& p) : processor(p)
+    explicit ResponsePlot(OctaveFilterAudioProcessor& p) : processor(p), renderThread(*this)
     {
-        startTimerHz(24);
+        frequencies.reserve(192);
+
+        for (size_t i = 0; i < 192; ++i)
+        {
+            const auto proportion = static_cast<double>(i) / 191.0;
+            frequencies.push_back(20.0 * std::pow(1000.0, proportion));
+        }
+
+        queuedRevision = processor.getResponseRevision();
+        renderThread.requestUpdate(queuedRevision);
+        startTimerHz(18);
     }
+
+    ~ResponsePlot() override = default;
 
     void paint(juce::Graphics& g) override
     {
@@ -108,22 +120,119 @@ public:
     }
 
 private:
+    class PlotRenderThread final : private juce::Thread
+    {
+    public:
+        explicit PlotRenderThread(ResponsePlot& ownerPlot)
+            : juce::Thread("OctaveFilterResponsePlot"), owner(ownerPlot)
+        {
+            startThread();
+        }
+
+        ~PlotRenderThread() override
+        {
+            signalThreadShouldExit();
+            notify();
+            stopThread(1500);
+        }
+
+        void requestUpdate(uint64_t revision)
+        {
+            {
+                const std::lock_guard<std::mutex> lock(requestMutex);
+                requestedRevision = revision;
+                hasPendingRequest = true;
+            }
+
+            notify();
+        }
+
+        bool fetchCompleted(std::vector<double>& magnitudes, uint64_t& revision)
+        {
+            const std::lock_guard<std::mutex> lock(resultMutex);
+
+            if (! hasCompletedResult)
+                return false;
+
+            magnitudes = completedMagnitudes;
+            revision = completedRevision;
+            hasCompletedResult = false;
+            return true;
+        }
+
+    private:
+        ResponsePlot& owner;
+        std::mutex requestMutex;
+        std::mutex resultMutex;
+        uint64_t requestedRevision = 0;
+        uint64_t completedRevision = 0;
+        bool hasPendingRequest = false;
+        bool hasCompletedResult = false;
+        std::vector<double> completedMagnitudes;
+
+        void run() override
+        {
+            while (! threadShouldExit())
+            {
+                uint64_t revisionToRender = 0;
+                bool shouldRender = false;
+
+                {
+                    const std::lock_guard<std::mutex> lock(requestMutex);
+                    if (hasPendingRequest)
+                    {
+                        revisionToRender = requestedRevision;
+                        hasPendingRequest = false;
+                        shouldRender = true;
+                    }
+                }
+
+                if (! shouldRender)
+                {
+                    wait(100);
+                    continue;
+                }
+
+                auto renderedMagnitudes = owner.processor.getResponseMagnitudes(owner.frequencies);
+
+                if (threadShouldExit())
+                    break;
+
+                {
+                    const std::lock_guard<std::mutex> lock(resultMutex);
+                    completedMagnitudes = std::move(renderedMagnitudes);
+                    completedRevision = revisionToRender;
+                    hasCompletedResult = true;
+                }
+            }
+        }
+    };
+
     OctaveFilterAudioProcessor& processor;
+    std::vector<double> frequencies;
     std::vector<double> responseMagnitudes;
+    PlotRenderThread renderThread;
+    uint64_t queuedRevision = 0;
 
     void timerCallback() override
     {
-        std::vector<double> frequencies;
-        frequencies.reserve(256);
+        const auto currentRevision = processor.getResponseRevision();
 
-        for (size_t i = 0; i < 256; ++i)
+        if (currentRevision != queuedRevision)
         {
-            const auto proportion = static_cast<double>(i) / 255.0;
-            frequencies.push_back(20.0 * std::pow(1000.0, proportion));
+            queuedRevision = currentRevision;
+            renderThread.requestUpdate(currentRevision);
         }
 
-        responseMagnitudes = processor.getResponseMagnitudes(frequencies);
-        repaint();
+        uint64_t completedRevision = 0;
+        std::vector<double> renderedMagnitudes;
+
+        if (renderThread.fetchCompleted(renderedMagnitudes, completedRevision))
+        {
+            juce::ignoreUnused(completedRevision);
+            responseMagnitudes = std::move(renderedMagnitudes);
+            repaint();
+        }
     }
 };
 
@@ -148,7 +257,14 @@ OctaveFilterAudioProcessorEditor::OctaveFilterAudioProcessorEditor(OctaveFilterA
     topologyBox.addItem("Constant-Q", 1);
     topologyBox.addItem("Butterworth Band", 2);
     topologyBox.addItem("Phase-Matched LR", 3);
+    topologyBox.addItem("Surgical ISO", 4);
     addAndMakeVisible(topologyBox);
+
+    configureLabel(precisionLabel, "Precision");
+    precisionBox.addItem("High FIR", 1);
+    precisionBox.addItem("Ultra FIR", 2);
+    precisionBox.addItem("Maximum FIR", 3);
+    addAndMakeVisible(precisionBox);
 
     configureLabel(frequencyLabel, "Centre");
     configureSlider(frequencySlider);
@@ -171,6 +287,10 @@ OctaveFilterAudioProcessorEditor::OctaveFilterAudioProcessorEditor(OctaveFilterA
     orderBox.addItem("24 dB/Oct", 2);
     orderBox.addItem("36 dB/Oct", 3);
     orderBox.addItem("48 dB/Oct", 4);
+    orderBox.addItem("60 dB/Oct", 5);
+    orderBox.addItem("72 dB/Oct", 6);
+    orderBox.addItem("84 dB/Oct", 7);
+    orderBox.addItem("96 dB/Oct", 8);
     addAndMakeVisible(orderBox);
 
     configureLabel(mixLabel, "Mix");
@@ -183,6 +303,7 @@ OctaveFilterAudioProcessorEditor::OctaveFilterAudioProcessorEditor(OctaveFilterA
 
     modeAttachment = std::make_unique<ComboAttachment>(processorRef.apvts, "mode", modeBox);
     topologyAttachment = std::make_unique<ComboAttachment>(processorRef.apvts, "topology", topologyBox);
+    precisionAttachment = std::make_unique<ComboAttachment>(processorRef.apvts, "precision", precisionBox);
     frequencyAttachment = std::make_unique<SliderAttachment>(processorRef.apvts, "frequency", frequencySlider);
     snapAttachment = std::make_unique<ButtonAttachment>(processorRef.apvts, "isoSnap", isoSnapButton);
     orderAttachment = std::make_unique<ComboAttachment>(processorRef.apvts, "order", orderBox);
@@ -248,10 +369,11 @@ void OctaveFilterAudioProcessorEditor::resized()
         return lane;
     };
 
-    auto laneA = takeLane(topRow, 142);
-    auto laneB = takeLane(topRow, 204);
-    auto laneC = takeLane(topRow, 290);
-    auto laneD = topRow;
+    auto laneA = takeLane(topRow, 128);
+    auto laneB = takeLane(topRow, 190);
+    auto laneC = takeLane(topRow, 170);
+    auto laneD = takeLane(topRow, 250);
+    auto laneE = topRow;
 
     auto placeControl = [] (juce::Rectangle<int> area, juce::Label& label, juce::Component& control)
     {
@@ -262,13 +384,14 @@ void OctaveFilterAudioProcessorEditor::resized()
 
     placeControl(laneA, modeLabel, modeBox);
     placeControl(laneB, topologyLabel, topologyBox);
+    placeControl(laneC, precisionLabel, precisionBox);
 
-    frequencyLabel.setBounds(laneC.removeFromTop(20));
-    frequencyValueLabel.setBounds(laneC.removeFromTop(28));
-    laneC.removeFromTop(6);
-    frequencySlider.setBounds(laneC.removeFromTop(30));
+    frequencyLabel.setBounds(laneD.removeFromTop(20));
+    frequencyValueLabel.setBounds(laneD.removeFromTop(28));
+    laneD.removeFromTop(6);
+    frequencySlider.setBounds(laneD.removeFromTop(30));
 
-    isoSnapButton.setBounds(laneD.removeFromTop(48));
+    isoSnapButton.setBounds(laneE.removeFromTop(48));
 
     auto bottomA = takeLane(bottomRow, 186);
     auto bottomB = takeLane(bottomRow, 220);
