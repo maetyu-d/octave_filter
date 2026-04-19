@@ -24,8 +24,6 @@ private:
     OctaveFilterAudioProcessor& processorRef;
 
     juce::Label titleLabel;
-    juce::Label subtitleLabel;
-
     std::unique_ptr<ResponsePlot> responsePlot;
 
     juce::Label modeLabel;

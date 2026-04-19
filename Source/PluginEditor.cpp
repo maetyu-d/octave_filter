@@ -137,11 +137,6 @@ OctaveFilterAudioProcessorEditor::OctaveFilterAudioProcessorEditor(OctaveFilterA
     titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
     addAndMakeVisible(titleLabel);
 
-    subtitleLabel.setText("ISO-snapped octave and third-octave filtering with surgical and phase-aware topologies",
-                          juce::dontSendNotification);
-    subtitleLabel.setColour(juce::Label::textColourId, juce::Colour::fromRGB(190, 201, 211));
-    addAndMakeVisible(subtitleLabel);
-
     addAndMakeVisible(*responsePlot);
 
     configureLabel(modeLabel, "Band Width");
@@ -234,17 +229,16 @@ void OctaveFilterAudioProcessorEditor::resized()
 {
     auto bounds = getLocalBounds().reduced(24);
 
-    auto header = bounds.removeFromTop(58);
-    titleLabel.setBounds(header.removeFromTop(34));
-    subtitleLabel.setBounds(header);
+    auto header = bounds.removeFromTop(38);
+    titleLabel.setBounds(header);
+
+    bounds.removeFromTop(12);
+    responsePlot->setBounds(bounds.removeFromTop(192));
 
     bounds.removeFromTop(18);
-    responsePlot->setBounds(bounds.removeFromTop(204));
 
-    bounds.removeFromTop(20);
-
-    auto topRow = bounds.removeFromTop(94);
-    auto bottomRow = bounds.removeFromTop(86);
+    auto topRow = bounds.removeFromTop(88);
+    auto bottomRow = bounds.removeFromTop(110);
     constexpr auto gap = 14;
 
     auto takeLane = [] (juce::Rectangle<int>& row, int width)
