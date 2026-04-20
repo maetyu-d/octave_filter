@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(OctaveFilter VERSION 0.1.2 LANGUAGES C CXX)
+project(OctaveFilter VERSION 0.1.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,15 +19,18 @@ if (NOT JUCE_FOUND)
 endif()
 
 juce_add_plugin(OctaveFilter
-    COMPANY_NAME "OpenAI"
-    BUNDLE_ID "com.openai.octavefilter"
+    COMPANY_NAME "matd.space"
+    COMPANY_WEBSITE "https://matd.space"
+    BUNDLE_ID "space.matd.octavefilter"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+    VERSION "0.1.3"
+    BUILD_VERSION "1.0.3"
     COPY_PLUGIN_AFTER_BUILD TRUE
-    PLUGIN_MANUFACTURER_CODE OpAI
+    PLUGIN_MANUFACTURER_CODE MtDS
     PLUGIN_CODE OcFl
     FORMATS AU VST3 Standalone
     PRODUCT_NAME "Octave Filter")

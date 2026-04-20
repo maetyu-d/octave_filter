@@ -70,9 +70,13 @@ private:
 
     struct FilterBank
     {
-        std::array<Filter, maxStages> highPass {};
-        std::array<Filter, maxStages> lowPass {};
-        std::array<Filter, maxStages> bandPass {};
+        std::array<Filter, maxStages> highPassA {};
+        std::array<Filter, maxStages> highPassB {};
+        std::array<Filter, maxStages> lowPassA {};
+        std::array<Filter, maxStages> lowPassB {};
+        std::array<Filter, maxStages> bandPassA {};
+        std::array<Filter, maxStages> bandPassB {};
+        bool iirAIsActive = true;
         FIRFilter linearPhaseA;
         FIRFilter linearPhaseB;
         bool linearPhaseAIsActive = true;
@@ -121,6 +125,7 @@ private:
     float configuredLowerCutoffHz = -1.0f;
     float configuredUpperCutoffHz = -1.0f;
     int configuredFIRTapCount = 1023;
+    bool iirFilterReady = false;
     bool surgicalFilterReady = false;
     std::atomic<uint64_t> responseRevision { 1 };
 
@@ -131,6 +136,8 @@ private:
     int pendingSurgicalTapCount = 0;
     mutable std::mutex activeSurgicalMutex;
     typename FIRCoefficients::Ptr activeSurgicalCoefficients;
+    float iirCrossfade = 1.0f;
+    float iirCrossfadeStep = 1.0f;
     float surgicalCrossfade = 1.0f;
     float surgicalCrossfadeStep = 1.0f;
     SurgicalDesignerThread surgicalDesigner;

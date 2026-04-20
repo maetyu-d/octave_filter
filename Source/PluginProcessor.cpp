@@ -102,6 +102,8 @@ void OctaveFilterAudioProcessor::prepareToPlay(double sampleRate, int)
     smoothedFrequency.reset(sampleRate, 0.03);
     smoothedMix.reset(sampleRate, 0.03);
     smoothedOutputGain.reset(sampleRate, 0.03);
+    iirCrossfade = 1.0f;
+    iirCrossfadeStep = static_cast<float>(1.0 / (0.02 * sampleRate));
     surgicalCrossfade = 1.0f;
     surgicalCrossfadeStep = static_cast<float>(1.0 / (0.02 * sampleRate));
     syncSmoothersImmediately();
@@ -142,26 +144,10 @@ void OctaveFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
     if (surgicalModeActive)
         publishPendingSurgicalCoefficients();
 
+    smoothedFrequency.skip(buffer.getNumSamples());
+
     for (auto sampleIndex = 0; sampleIndex < buffer.getNumSamples(); ++sampleIndex)
     {
-        if (! surgicalModeActive)
-        {
-            const auto currentFrequency = getEffectiveFrequencyHz(smoothedFrequency.getNextValue());
-            const auto [lowerEdge, upperEdge] = getBandEdges(currentFrequency);
-
-            if (configuredFrequencyHz < 0.0f
-                || std::abs(currentFrequency - configuredFrequencyHz) > 0.01f
-                || std::abs(lowerEdge - configuredLowerCutoffHz) > 0.01f
-                || std::abs(upperEdge - configuredUpperCutoffHz) > 0.01f)
-            {
-                updateAllCoefficients(currentFrequency);
-            }
-        }
-        else
-        {
-            smoothedFrequency.skip(1);
-        }
-
         const auto wetMix = smoothedMix.getNextValue();
         const auto dryMix = 1.0f - wetMix;
         const auto outputGain = smoothedOutputGain.getNextValue();
@@ -172,6 +158,17 @@ void OctaveFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
             const auto input = channelData[sampleIndex];
             const auto filtered = processTopologySample(channel, input);
             channelData[sampleIndex] = ((filtered * wetMix) + (input * dryMix)) * outputGain;
+        }
+
+        if (iirCrossfade < 1.0f)
+        {
+            iirCrossfade = juce::jmin(1.0f, iirCrossfade + iirCrossfadeStep);
+
+            if (iirCrossfade >= 1.0f)
+            {
+                for (auto& filterBank : filterBanks)
+                    filterBank.iirAIsActive = ! filterBank.iirAIsActive;
+            }
         }
 
         if (surgicalModeActive && surgicalCrossfade < 1.0f)
@@ -483,6 +480,8 @@ void OctaveFilterAudioProcessor::resetFilters()
     configuredUpperCutoffHz = -1.0f;
     currentSurgicalDesignVersion = 0;
     configuredFIRTapCount = 0;
+    iirFilterReady = false;
+    iirCrossfade = 1.0f;
     surgicalFilterReady = false;
     surgicalCrossfade = 1.0f;
     pendingSurgicalCoefficients = nullptr;
@@ -494,7 +493,9 @@ void OctaveFilterAudioProcessor::resetFilters()
 
     for (auto& filterBank : filterBanks)
     {
-        for (auto* filterArray : { &filterBank.highPass, &filterBank.lowPass, &filterBank.bandPass })
+        for (auto* filterArray : { &filterBank.highPassA, &filterBank.highPassB,
+                                   &filterBank.lowPassA, &filterBank.lowPassB,
+                                   &filterBank.bandPassA, &filterBank.bandPassB })
         {
             for (auto& filter : *filterArray)
             {
@@ -503,6 +504,7 @@ void OctaveFilterAudioProcessor::resetFilters()
             }
         }
 
+        filterBank.iirAIsActive = true;
         filterBank.linearPhaseA = FIRFilter();
         filterBank.linearPhaseB = FIRFilter();
         filterBank.linearPhaseA.reset();
@@ -553,33 +555,53 @@ int OctaveFilterAudioProcessor::getEffectiveFIRTapCount() const
 float OctaveFilterAudioProcessor::processTopologySample(int channel, float inputSample)
 {
     auto& filterBank = filterBanks[static_cast<size_t>(channel)];
+    const auto stageCount = getEffectiveStageCount();
 
-    if (currentTopology == FilterTopology::constantQ)
+    auto processIIRBank = [&] (bool useActiveBank, bool useBandPass, bool useHighPass, bool useLowPass)
     {
         auto value = inputSample;
-        for (auto stage = 0; stage < currentStageCount; ++stage)
-            value = filterBank.bandPass[static_cast<size_t>(stage)].processSample(value);
+        auto& bandPass = useActiveBank == filterBank.iirAIsActive ? filterBank.bandPassA : filterBank.bandPassB;
+        auto& highPass = useActiveBank == filterBank.iirAIsActive ? filterBank.highPassA : filterBank.highPassB;
+        auto& lowPass = useActiveBank == filterBank.iirAIsActive ? filterBank.lowPassA : filterBank.lowPassB;
+
+        if (useBandPass)
+            for (auto stage = 0; stage < stageCount; ++stage)
+                value = bandPass[static_cast<size_t>(stage)].processSample(value);
+
+        if (useHighPass)
+            for (auto stage = 0; stage < stageCount; ++stage)
+                value = highPass[static_cast<size_t>(stage)].processSample(value);
+
+        if (useLowPass)
+            for (auto stage = 0; stage < stageCount; ++stage)
+                value = lowPass[static_cast<size_t>(stage)].processSample(value);
+
         return value;
-    }
+    };
+
+    auto processCrossfadedIIR = [&] (bool useBandPass, bool useHighPass, bool useLowPass)
+    {
+        if (! iirFilterReady)
+            return inputSample;
+
+        const auto activeSample = processIIRBank(true, useBandPass, useHighPass, useLowPass);
+
+        if (iirCrossfade < 1.0f)
+        {
+            const auto standbySample = processIIRBank(false, useBandPass, useHighPass, useLowPass);
+            return (activeSample * (1.0f - iirCrossfade)) + (standbySample * iirCrossfade);
+        }
+
+        return activeSample;
+    };
+
+    if (currentTopology == FilterTopology::constantQ)
+        return processCrossfadedIIR(true, false, false);
 
     if (currentTopology == FilterTopology::surgicalIso)
     {
         if (! surgicalFilterReady)
-        {
-            auto value = inputSample;
-            const auto stageCount = getEffectiveStageCount();
-
-            for (auto stage = 0; stage < stageCount; ++stage)
-                value = filterBank.bandPass[static_cast<size_t>(stage)].processSample(value);
-
-            for (auto stage = 0; stage < stageCount; ++stage)
-                value = filterBank.highPass[static_cast<size_t>(stage)].processSample(value);
-
-            for (auto stage = 0; stage < stageCount; ++stage)
-                value = filterBank.lowPass[static_cast<size_t>(stage)].processSample(value);
-
-            return value;
-        }
+            return processCrossfadedIIR(true, true, true);
 
         auto& activeFilter = filterBank.linearPhaseAIsActive ? filterBank.linearPhaseA : filterBank.linearPhaseB;
         auto& standbyFilter = filterBank.linearPhaseAIsActive ? filterBank.linearPhaseB : filterBank.linearPhaseA;
@@ -595,16 +617,7 @@ float OctaveFilterAudioProcessor::processTopologySample(int channel, float input
         return activeSample;
     }
 
-    auto value = inputSample;
-    const auto stageCount = getEffectiveStageCount();
-
-    for (auto stage = 0; stage < stageCount; ++stage)
-        value = filterBank.highPass[static_cast<size_t>(stage)].processSample(value);
-
-    for (auto stage = 0; stage < stageCount; ++stage)
-        value = filterBank.lowPass[static_cast<size_t>(stage)].processSample(value);
-
-    return value;
+    return processCrossfadedIIR(false, true, true);
 }
 
 void OctaveFilterAudioProcessor::updateAllCoefficients(float centreFrequency)
@@ -621,15 +634,42 @@ void OctaveFilterAudioProcessor::updateAllCoefficients(float centreFrequency)
     auto bandPass = makeBandPassCoefficients(currentSampleRate, configuredFrequencyHz, q);
     auto highPass = makeHighPassCoefficients(currentSampleRate, lowerEdge, juce::MathConstants<float>::sqrt2);
     auto lowPass = makeLowPassCoefficients(currentSampleRate, upperEdge, juce::MathConstants<float>::sqrt2);
+
     for (auto& filterBank : filterBanks)
     {
-        for (size_t stage = 0; stage < maxStages; ++stage)
+        auto assignIIRCoefficients = [] (auto& filterArray, const auto& coefficients)
         {
-            *filterBank.bandPass[stage].coefficients = *bandPass;
-            *filterBank.highPass[stage].coefficients = *highPass;
-            *filterBank.lowPass[stage].coefficients = *lowPass;
+            for (auto& filter : filterArray)
+            {
+                *filter.coefficients = *coefficients;
+                filter.reset();
+            }
+        };
+
+        if (! iirFilterReady)
+        {
+            assignIIRCoefficients(filterBank.bandPassA, bandPass);
+            assignIIRCoefficients(filterBank.bandPassB, bandPass);
+            assignIIRCoefficients(filterBank.highPassA, highPass);
+            assignIIRCoefficients(filterBank.highPassB, highPass);
+            assignIIRCoefficients(filterBank.lowPassA, lowPass);
+            assignIIRCoefficients(filterBank.lowPassB, lowPass);
+        }
+        else
+        {
+            auto& standbyBandPass = filterBank.iirAIsActive ? filterBank.bandPassB : filterBank.bandPassA;
+            auto& standbyHighPass = filterBank.iirAIsActive ? filterBank.highPassB : filterBank.highPassA;
+            auto& standbyLowPass = filterBank.iirAIsActive ? filterBank.lowPassB : filterBank.lowPassA;
+            assignIIRCoefficients(standbyBandPass, bandPass);
+            assignIIRCoefficients(standbyHighPass, highPass);
+            assignIIRCoefficients(standbyLowPass, lowPass);
         }
     }
+
+    if (! iirFilterReady)
+        iirFilterReady = true;
+    else
+        iirCrossfade = 0.0f;
 
     if (currentTopology == FilterTopology::surgicalIso)
         queueSurgicalDesign(configuredFrequencyHz, lowerEdge, upperEdge);
